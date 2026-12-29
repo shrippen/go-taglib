@@ -15,7 +15,7 @@ index 4c55852..b6bd0c1 100644
      else {
        debug("MP4: 64-bit atoms are not supported");
 diff --git a/taglib/mp4/mp4tag.cpp b/taglib/mp4/mp4tag.cpp
-index 6e09496..11b839b 100644
+index 6e09496..b6633a2 100644
 --- a/taglib/mp4/mp4tag.cpp
 +++ b/taglib/mp4/mp4tag.cpp
 @@ -107,14 +107,7 @@ MP4::Tag::save()
@@ -78,7 +78,19 @@ index 6e09496..11b839b 100644
  void
  MP4::Tag::updateOffsets(offset_t delta, offset_t offset)
  {
-@@ -224,7 +237,7 @@ MP4::Tag::updateOffsets(offset_t delta, offset_t offset)
+@@ -203,7 +216,10 @@ MP4::Tag::updateOffsets(offset_t delta, offset_t offset)
+     }
+   }
+ 
+-  if(MP4::Atom *moof = d->atoms->find("moof")) {
++  // Every fragment names its offset, not the first alone.
++  for(const auto &moof : d->atoms->atoms()) {
++    if(moof->name() != "moof")
++      continue;
+     const MP4::AtomList tfhd = moof->findall("tfhd", true);
+     for(const auto &atom : tfhd) {
+       if(atom->offset() > offset) {
+@@ -224,7 +240,7 @@ MP4::Tag::updateOffsets(offset_t delta, offset_t offset)
    }
  }
  
@@ -87,7 +99,7 @@ index 6e09496..11b839b 100644
  MP4::Tag::saveNew(ByteVector data)
  {
    data = renderAtom("meta", ByteVector(4, '\0') +
-@@ -239,6 +252,9 @@ MP4::Tag::saveNew(ByteVector data)
+@@ -239,6 +255,9 @@ MP4::Tag::saveNew(ByteVector data)
    }
  
    offset_t offset = path.back()->offset() + 8;
@@ -97,7 +109,7 @@ index 6e09496..11b839b 100644
    d->file->insert(data, offset, 0);
  
    updateParents(path, data.size());
-@@ -248,9 +264,10 @@ MP4::Tag::saveNew(ByteVector data)
+@@ -248,9 +267,10 @@ MP4::Tag::saveNew(ByteVector data)
  
    d->file->seek(offset);
    path.back()->prependChild(new Atom(d->file));
@@ -109,7 +121,7 @@ index 6e09496..11b839b 100644
  MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
  {
    auto it = path.end();
-@@ -289,6 +306,9 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
+@@ -289,6 +309,9 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
        delta = 0;
      }
  
@@ -119,7 +131,7 @@ index 6e09496..11b839b 100644
      d->file->insert(data, offset, length);
  
      if(delta) {
-@@ -310,6 +330,7 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
+@@ -310,6 +333,7 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
        }
      }
    }

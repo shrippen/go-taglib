@@ -8,9 +8,9 @@ if [ -z "$wasi_loc" ]; then
     exit 1
 fi
 
-# TagLib counts on long having 64 bits; in wasm32 it has 32.
-patch -d taglib -p1 <patches/large-files.patch
-trap 'patch -R -d taglib -p1 <patches/large-files.patch' EXIT
+# Large files: TagLib counts on long having 64 bits, in wasm32 it has 32. And MP4 fragments.
+patch -d taglib -p1 <patches/taglib.patch
+trap 'patch -R -d taglib -p1 <patches/taglib.patch' EXIT
 
 cmake -DWASI_SDK_PREFIX="$wasi_loc" -DCMAKE_TOOLCHAIN_FILE="$wasi_loc/share/cmake/wasi-sdk.cmake" -B build .
 cmake --build build --target taglib
