@@ -357,11 +357,13 @@ var getRuntimeOnce = sync.OnceValues(func() (rc, error) {
 func newRuntime(cacheDir string) (rc, error) {
 	ctx := context.Background()
 
-	compilationCache, err := wazero.NewCompilationCacheWithDir(cacheDir)
-	if err != nil {
-		// If creating the cache on the filesystem fails,
-		// fall back to an in-memory compilation cache:
-		compilationCache = wazero.NewCompilationCache()
+	// Without a folder on the filesystem that is ours alone, fall back to an
+	// in-memory compilation cache.
+	compilationCache := wazero.NewCompilationCache()
+	if err := ownDir(cacheDir); err == nil {
+		if onDisk, err := wazero.NewCompilationCacheWithDir(cacheDir); err == nil {
+			compilationCache = onDisk
+		}
 	}
 
 	runtime := wazero.NewRuntimeWithConfig(ctx,
@@ -370,7 +372,7 @@ func newRuntime(cacheDir string) (rc, error) {
 	)
 	wasi_snapshot_preview1.MustInstantiate(ctx, runtime)
 
-	_, err = runtime.
+	_, err := runtime.
 		NewHostModuleBuilder("env").
 		NewFunctionBuilder().WithFunc(func(int32) int32 { panic("__cxa_allocate_exception") }).Export("__cxa_allocate_exception").
 		NewFunctionBuilder().WithFunc(func(int32, int32, int32) { panic("__cxa_throw") }).Export("__cxa_throw").
