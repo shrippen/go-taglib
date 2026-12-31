@@ -15,7 +15,7 @@ index 4c55852..b6bd0c1 100644
      else {
        debug("MP4: 64-bit atoms are not supported");
 diff --git a/taglib/mp4/mp4tag.cpp b/taglib/mp4/mp4tag.cpp
-index 6e09496..b6633a2 100644
+index 6e09496..a24b636 100644
 --- a/taglib/mp4/mp4tag.cpp
 +++ b/taglib/mp4/mp4tag.cpp
 @@ -107,14 +107,7 @@ MP4::Tag::save()
@@ -90,16 +90,56 @@ index 6e09496..b6633a2 100644
      const MP4::AtomList tfhd = moof->findall("tfhd", true);
      for(const auto &atom : tfhd) {
        if(atom->offset() > offset) {
-@@ -224,7 +240,7 @@ MP4::Tag::updateOffsets(offset_t delta, offset_t offset)
+@@ -222,9 +238,48 @@ MP4::Tag::updateOffsets(offset_t delta, offset_t offset)
+       }
+     }
    }
++
++  // The table to seek by, at the end, names each fragment too.
++  for(const auto &mfra : d->atoms->atoms()) {
++    if(mfra->name() == "mfra")
++      updateSeekTable(mfra->offset() > offset ? mfra->offset() + delta : mfra->offset(), mfra->length(), delta, offset);
++  }
  }
  
--void
+ void
++MP4::Tag::updateSeekTable(offset_t start, offset_t length, offset_t delta, offset_t offset)
++{
++  d->file->seek(start);
++  ByteVector data = d->file->readBlock(static_cast<size_t>(length));
++
++  for(unsigned int box = 8; box + 24 <= data.size();) {
++    const unsigned int size = data.toUInt(box);
++    if(size < 8 || size > data.size() - box)
++      return;
++
++    if(data.containsAt("tfra", box + 4) && size >= 24) {
++      // Version and flags, track, the widths of three numbers, how many entries.
++      const bool wide = data[box + 8] == 1;
++      const unsigned int widths = data.toUInt(box + 16);
++      const unsigned int numbers = (widths >> 4 & 3) + (widths >> 2 & 3) + (widths & 3) + 3;
++      const unsigned int field = wide ? 8 : 4;
++      const unsigned int entry = 2 * field + numbers;
++      unsigned int count = data.toUInt(box + 20);
++
++      for(unsigned int at = box + 24; count > 0 && at + entry <= box + size; at += entry, --count) {
++        const long long o = wide ? data.toLongLong(at + field) : data.toUInt(at + field);
++        if(o <= offset)
++          continue;
++        d->file->seek(start + at + field);
++        d->file->writeBlock(wide ? ByteVector::fromLongLong(o + delta)
++                                 : ByteVector::fromUInt(static_cast<unsigned int>(o + delta)));
++      }
++    }
++    box += size;
++  }
++}
++
 +bool
  MP4::Tag::saveNew(ByteVector data)
  {
    data = renderAtom("meta", ByteVector(4, '\0') +
-@@ -239,6 +255,9 @@ MP4::Tag::saveNew(ByteVector data)
+@@ -239,6 +294,9 @@ MP4::Tag::saveNew(ByteVector data)
    }
  
    offset_t offset = path.back()->offset() + 8;
@@ -109,7 +149,7 @@ index 6e09496..b6633a2 100644
    d->file->insert(data, offset, 0);
  
    updateParents(path, data.size());
-@@ -248,9 +267,10 @@ MP4::Tag::saveNew(ByteVector data)
+@@ -248,9 +306,10 @@ MP4::Tag::saveNew(ByteVector data)
  
    d->file->seek(offset);
    path.back()->prependChild(new Atom(d->file));
@@ -121,7 +161,7 @@ index 6e09496..b6633a2 100644
  MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
  {
    auto it = path.end();
-@@ -289,6 +309,9 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
+@@ -289,6 +348,9 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
        delta = 0;
      }
  
@@ -131,7 +171,7 @@ index 6e09496..b6633a2 100644
      d->file->insert(data, offset, length);
  
      if(delta) {
-@@ -310,6 +333,7 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
+@@ -310,6 +372,7 @@ MP4::Tag::saveExisting(ByteVector data, const AtomList &path)
        }
      }
    }
@@ -140,13 +180,14 @@ index 6e09496..b6633a2 100644
  
  String
 diff --git a/taglib/mp4/mp4tag.h b/taglib/mp4/mp4tag.h
-index bae7d23..68d845e 100644
+index bae7d23..7803c41 100644
 --- a/taglib/mp4/mp4tag.h
 +++ b/taglib/mp4/mp4tag.h
-@@ -122,9 +122,10 @@ namespace TagLib {
+@@ -122,9 +122,11 @@ namespace TagLib {
  
          void updateParents(const AtomList &path, offset_t delta, int ignore = 0);
          void updateOffsets(offset_t delta, offset_t offset);
++        void updateSeekTable(offset_t start, offset_t length, offset_t delta, offset_t offset);
 +        bool offsetsFit(offset_t delta, offset_t offset);
  
 -        void saveNew(ByteVector data);
