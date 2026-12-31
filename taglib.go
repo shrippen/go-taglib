@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
@@ -142,15 +144,8 @@ func ReadTags(path string) (map[string][]string, error) {
 		return nil, fmt.Errorf("make path abs %w", err)
 	}
 
-	dir := filepath.Dir(path)
-	mod, err := newModuleRO(dir)
-	if err != nil {
-		return nil, fmt.Errorf("init module: %w", err)
-	}
-	defer mod.close()
-
 	var raw wasmStrings
-	if err := mod.call("taglib_file_tags", &raw, wasmString(wasmPath(path))); err != nil {
+	if err := read(filepath.Dir(path), "taglib_file_tags", &raw, wasmString(wasmPath(path))); err != nil {
 		return nil, fmt.Errorf("call: %w", err)
 	}
 	if raw == nil {
@@ -206,15 +201,8 @@ func ReadProperties(path string) (Properties, error) {
 		return Properties{}, fmt.Errorf("make path abs %w", err)
 	}
 
-	dir := filepath.Dir(path)
-	mod, err := newModuleRO(dir)
-	if err != nil {
-		return Properties{}, fmt.Errorf("init module: %w", err)
-	}
-	defer mod.close()
-
 	var raw wasmFileProperties
-	if err := mod.call("taglib_file_read_properties", &raw, wasmString(wasmPath(path))); err != nil {
+	if err := read(filepath.Dir(path), "taglib_file_read_properties", &raw, wasmString(wasmPath(path))); err != nil {
 		return Properties{}, fmt.Errorf("call: %w", err)
 	}
 
@@ -259,20 +247,13 @@ func WriteTags(path string, tags map[string][]string, opts WriteOption) error {
 		return fmt.Errorf("make path abs %w", err)
 	}
 
-	dir := filepath.Dir(path)
-	mod, err := newModule(dir)
-	if err != nil {
-		return fmt.Errorf("init module: %w", err)
-	}
-	defer mod.close()
-
 	var raw []string
 	for k, vs := range tags {
 		raw = append(raw, fmt.Sprintf("%s\t%s", k, strings.Join(vs, "\v")))
 	}
 
 	var out wasmBool
-	if err := mod.call("taglib_file_write_tags", &out, wasmString(wasmPath(path)), wasmStrings(raw), wasmUint8(opts)); err != nil {
+	if err := write(filepath.Dir(path), "taglib_file_write_tags", &out, wasmString(wasmPath(path)), wasmStrings(raw), wasmUint8(opts)); err != nil {
 		return fmt.Errorf("call: %w", err)
 	}
 	if !out {
@@ -301,14 +282,8 @@ func ReadImageOptions(path string, index int) ([]byte, error) {
 		return nil, fmt.Errorf("make path abs %w", err)
 	}
 
-	mod, err := newModuleRO(filepath.Dir(path))
-	if err != nil {
-		return nil, fmt.Errorf("init module: %w", err)
-	}
-	defer mod.close()
-
 	var img wasmBytes
-	if err := mod.call("taglib_file_read_image", &img, wasmString(wasmPath(path)), wasmInt(index)); err != nil {
+	if err := read(filepath.Dir(path), "taglib_file_read_image", &img, wasmString(wasmPath(path)), wasmInt(index)); err != nil {
 		return nil, fmt.Errorf("call: %w", err)
 	}
 
@@ -329,14 +304,8 @@ func WriteImageOptions(path string, image []byte, index int, imageType, descript
 		return fmt.Errorf("make path abs %w", err)
 	}
 
-	mod, err := newModule(filepath.Dir(path))
-	if err != nil {
-		return fmt.Errorf("init module: %w", err)
-	}
-	defer mod.close()
-
 	var out wasmBool
-	if err := mod.call("taglib_file_write_image", &out, wasmString(wasmPath(path)), wasmBytes(image), wasmInt(len(image)), wasmInt(index), wasmString(imageType), wasmString(description), wasmString(mimeType)); err != nil {
+	if err := write(filepath.Dir(path), "taglib_file_write_image", &out, wasmString(wasmPath(path)), wasmBytes(image), wasmInt(len(image)), wasmInt(index), wasmString(imageType), wasmString(description), wasmString(mimeType)); err != nil {
 		return fmt.Errorf("call: %w", err)
 	}
 	if !out {
@@ -353,6 +322,85 @@ type rc struct {
 var getRuntimeOnce = sync.OnceValues(func() (rc, error) {
 	return newRuntime(filepath.Join(os.TempDir(), fmt.Sprintf("go-taglib-wasm-%d", os.Getuid())))
 })
+
+// TagLib needs up to 14 times the size of a text and 6 times that of a picture:
+// without a limit a small file made for it could take 4 GiB, and one for each
+// caller. Nearly all files are read with little memory, many at a time. One
+// that needs more is read again with much, and waits for its turn.
+const (
+	littleMemory = 32 << 20
+	muchMemory   = 512 << 20
+)
+
+// muchTurn is held while a call may use much memory.
+var muchTurn sync.Mutex
+
+// ErrMemory is returned when the tags or pictures of a file, or those to write,
+// are too large to work with.
+var ErrMemory = errors.New("tags too large")
+
+// read calls a function that changes nothing in dir.
+func read(dir, name string, dest wasmResult, args ...wasmArg) error {
+	fsConfig := wazero.NewFSConfig().WithReadOnlyDirMount(dir, wasmPath(dir))
+	if err := callIn(littleMemory, fsConfig, name, dest, args...); !errors.Is(err, ErrMemory) {
+		return err
+	}
+
+	muchTurn.Lock()
+	defer muchTurn.Unlock()
+	return callIn(muchMemory, fsConfig, name, dest, args...)
+}
+
+// write calls a function that writes in dir. It has much memory at once: a
+// second try would find the file half written.
+func write(dir, name string, dest wasmResult, args ...wasmArg) error {
+	muchTurn.Lock()
+	defer muchTurn.Unlock()
+	return callIn(muchMemory, wazero.NewFSConfig().WithDirMount(dir, wasmPath(dir)), name, dest, args...)
+}
+
+func callIn(limit uint64, fsConfig wazero.FSConfig, name string, dest wasmResult, args ...wasmArg) error {
+	mem := &memory{limit: limit}
+	mod, err := newModule(mem, fsConfig)
+	if err != nil {
+		return fmt.Errorf("init module: %w", err)
+	}
+	defer mod.close()
+
+	params, ok := mod.encode(args)
+	if !ok {
+		return ErrMemory
+	}
+	err = mod.call(name, dest, params)
+	// Out of memory TagLib may leave out a picture without a word.
+	if mem.refused {
+		return ErrMemory
+	}
+	return err
+}
+
+// memory is that of one call. It remembers whether it was too small.
+type memory struct {
+	limit   uint64
+	buf     []byte
+	refused bool
+}
+
+func (m *memory) Reallocate(size uint64) []byte {
+	if size > m.limit {
+		m.refused = true
+		return nil
+	}
+	if size > uint64(cap(m.buf)) {
+		grown := make([]byte, size, min(max(size, 2*uint64(cap(m.buf))), m.limit))
+		copy(grown, m.buf)
+		m.buf = grown
+	}
+	m.buf = m.buf[:size]
+	return m.buf
+}
+
+func (m *memory) Free() { m.buf = nil }
 
 func newRuntime(cacheDir string) (rc, error) {
 	ctx := context.Background()
@@ -405,19 +453,10 @@ type module struct {
 	mod api.Module
 }
 
-func newModule(dir string) (module, error)   { return newModuleOpt(dir, false) }
-func newModuleRO(dir string) (module, error) { return newModuleOpt(dir, true) }
-func newModuleOpt(dir string, readOnly bool) (module, error) {
+func newModule(mem *memory, fsConfig wazero.FSConfig) (module, error) {
 	rt, err := getRuntimeOnce()
 	if err != nil {
 		return module{}, fmt.Errorf("get runtime once: %w", err)
-	}
-
-	fsConfig := wazero.NewFSConfig()
-	if readOnly {
-		fsConfig = fsConfig.WithReadOnlyDirMount(dir, wasmPath(dir))
-	} else {
-		fsConfig = fsConfig.WithDirMount(dir, wasmPath(dir))
 	}
 
 	cfg := wazero.
@@ -426,7 +465,8 @@ func newModuleOpt(dir string, readOnly bool) (module, error) {
 		WithStartFunctions("_initialize").
 		WithFSConfig(fsConfig)
 
-	ctx := context.Background()
+	ctx := experimental.WithMemoryAllocator(context.Background(), experimental.MemoryAllocatorFunc(
+		func(_, _ uint64) experimental.LinearMemory { return mem }))
 	mod, err := rt.InstantiateModule(ctx, rt.CompiledModule, cfg)
 	if err != nil {
 		return module{}, err
@@ -437,13 +477,16 @@ func newModuleOpt(dir string, readOnly bool) (module, error) {
 	}, nil
 }
 
+// errNoPtr is what malloc panics with when the memory is full.
+var errNoPtr = errors.New("no ptr")
+
 func (m *module) malloc(size uint32) uint32 {
 	var ptr wasmUint32
-	if err := m.call("malloc", &ptr, wasmUint32(size)); err != nil {
+	if err := m.call("malloc", &ptr, []uint64{uint64(size)}); err != nil {
 		panic(err)
 	}
 	if ptr == 0 {
-		panic("no ptr")
+		panic(errNoPtr)
 	}
 	return uint32(ptr)
 }
@@ -578,12 +621,24 @@ func (f *wasmFileProperties) decode(m *module, val uint64) {
 	}
 }
 
-func (m *module) call(name string, dest wasmResult, args ...wasmArg) error {
-	params := make([]uint64, 0, len(args))
+// encode puts the arguments into the memory; false: they do not fit.
+func (m *module) encode(args []wasmArg) (params []uint64, ok bool) {
+	defer func() {
+		if r := recover(); r == errNoPtr {
+			ok = false
+		} else if r != nil {
+			panic(r)
+		}
+	}()
+
+	params = make([]uint64, 0, len(args))
 	for _, a := range args {
 		params = append(params, a.encode(m))
 	}
+	return params, true
+}
 
+func (m *module) call(name string, dest wasmResult, params []uint64) error {
 	results, err := m.mod.ExportedFunction(name).Call(context.Background(), params...)
 	if err != nil {
 		return fmt.Errorf("call %q: %w", name, err)
